@@ -234,44 +234,43 @@ struct LockRecord
 
 void ReadWriteLock::LockForReading() noexcept
 {
-	TaskBase *_ecv_from const me = not_null(TaskBase::GetCallerTaskHandle());
-	RTOSIface::EnterTaskCriticalSection();
-
-	// If we own the write lock, ignore the read lock request
+	LockRecord *lr = nullptr;
 	{
-		LockRecord *_ecv_null const wl = writeLocks;					// capture volatile variable
-		if (wl != nullptr && wl->owner == me)
+		TaskBase *_ecv_from const me = not_null(TaskBase::GetCallerTaskHandle());
+		TaskCriticalSectionLocker lock;
+
+		// If we own the write lock, ignore the read lock request
 		{
-			RTOSIface::LeaveTaskCriticalSection();
+			LockRecord *_ecv_null const wl = writeLocks;					// capture volatile variable
+			if (wl != nullptr && wl->owner == me)
+			{
+				return;
+			}
+		}
+
+		// Check whether we already have a read lock, if we do then just increment the count
+		for (LockRecord *_ecv_null rl = readLocks; rl != nullptr; rl = rl->next)
+		{
+			if (rl->owner == me)
+			{
+				++rl->count;
+				return;
+			}
+		}
+
+		// We don't already own a read lock, so we need a new lock record
+		lr = new LockRecord(readLocks, me);
+		readLocks = lr;
+
+		// If nobody owns or is trying to acquire write lock, we can read lock
+		if (writeLocks == nullptr)
+		{
+			++lr->count;
 			return;
 		}
-	}
-
-	// Check whether we already have a read lock, if we do then just increment the count
-	for (LockRecord *_ecv_null rl = readLocks; rl != nullptr; rl = rl->next)
-	{
-		if (rl->owner == me)
-		{
-			++rl->count;
-			RTOSIface::LeaveTaskCriticalSection();
-			return;
-		}
-	}
-
-	// We don't already own a read lock, so we need a new lock record
-	LockRecord *const lr = new LockRecord(readLocks, me);
-	readLocks = lr;
-
-	// If nobody owns or is trying to acquire write lock, we can read lock
-	if (writeLocks == nullptr)
-	{
-		++lr->count;
-		RTOSIface::LeaveTaskCriticalSection();
-		return;
 	}
 
 	// If we get here we must wait until we are notified
-	RTOSIface::LeaveTaskCriticalSection();
 	do
 	{
 		TaskBase::TakeIndexed(NotifyIndices::ReadWriteLocker);
@@ -281,14 +280,13 @@ void ReadWriteLock::LockForReading() noexcept
 bool ReadWriteLock::ConditionalLockForReading() noexcept
 {
 	TaskBase *_ecv_from const me = not_null(TaskBase::GetCallerTaskHandle());
-	RTOSIface::EnterTaskCriticalSection();
+	TaskCriticalSectionLocker lock;
 
 	// If we own the write lock, ignore the read lock request
 	{
 		LockRecord *_ecv_null const wl = writeLocks;					// capture volatile variable
 		if (wl != nullptr && wl->owner == me)
 		{
-			RTOSIface::LeaveTaskCriticalSection();
 			return true;
 		}
 	}
@@ -299,7 +297,6 @@ bool ReadWriteLock::ConditionalLockForReading() noexcept
 		if (readOwner->owner == me)
 		{
 			++readOwner->count;
-			RTOSIface::LeaveTaskCriticalSection();
 			return true;
 		}
 	}
@@ -312,22 +309,21 @@ bool ReadWriteLock::ConditionalLockForReading() noexcept
 		LockRecord *const lr = new LockRecord(readLocks, me);
 		readLocks = lr;
 		++lr->count;
-		RTOSIface::LeaveTaskCriticalSection();
 		return true;
 	}
 
-	RTOSIface::LeaveTaskCriticalSection();
 	return false;
 }
 
 void ReadWriteLock::ReleaseReader() noexcept
 {
 	TaskBase *_ecv_from const me = not_null(TaskBase::GetCallerTaskHandle());
-	RTOSIface::EnterTaskCriticalSection();
+	TaskCriticalSectionLocker lock;
+
 	const LockRecord *_ecv_null const wl = writeLocks;			// capture volatile variable
 	if (wl == nullptr || wl->owner != me)				// if we own the write lock, ignore the read-unlock
 	{
-		// Check whether we already have a read lock, if we do then just increment the count
+		// Search for our read lock
 		bool foundOwnRecord = false;
 		LockRecord *_ecv_null prev = nullptr;
 		bool hasRemainingReadLocks = false;
@@ -374,6 +370,7 @@ void ReadWriteLock::ReleaseReader() noexcept
 		RTOS_ASSERT(foundOwnRecord);
 		if (!hasRemainingReadLocks)
 		{
+			// There are no read lock remaining so if any task is waiting for a write lock, provide it
 			LockRecord *_ecv_null const wr = writeLocks;		// capture volatile variable
 			if (wr != nullptr && wr->count == 0)
 			{
@@ -382,49 +379,47 @@ void ReadWriteLock::ReleaseReader() noexcept
 			}
 		}
 	}
-	RTOSIface::LeaveTaskCriticalSection();
 }
 
 void ReadWriteLock::LockForWriting() noexcept
 {
-	TaskBase *_ecv_from const me = not_null(TaskBase::GetCallerTaskHandle());
-	RTOSIface::EnterTaskCriticalSection();
-
-	LockRecord *_ecv_null wr = writeLocks;
-	if (wr != nullptr && wr->owner == me)
+	LockRecord *newLock = nullptr;
 	{
-		RTOS_ASSERT(wr->count != 0);
-		++wr->count;
-		RTOSIface::LeaveTaskCriticalSection();
-		return;
-	}
+		TaskBase *_ecv_from const me = not_null(TaskBase::GetCallerTaskHandle());
+		TaskCriticalSectionLocker lock;
 
-	// We need a new lock record
-	LockRecord *newLock = new LockRecord(nullptr, me);
-	if (wr == nullptr)
-	{
-		// Nobody else is waiting for the write lock, so make the write lock list point to our lock record
-		writeLocks = newLock;
-
-		// If there are no read locks, we can grab it. Any that exist must have a nonzero count.
-		if (readLocks == nullptr)
+		LockRecord *_ecv_null wr = writeLocks;
+		if (wr != nullptr && wr->owner == me)
 		{
-			++newLock->count;
-			RTOSIface::LeaveTaskCriticalSection();
+			RTOS_ASSERT(wr->count != 0);
+			++wr->count;
 			return;
 		}
-	}
-	else
-	{
-		// Add ourselves to the queue of tasks waiting for a write lock
-		while (wr->next != nullptr)
-		{
-			wr = wr->next;
-		}
-		wr->next = newLock;
-	}
 
-	RTOSIface::LeaveTaskCriticalSection();
+		// We need a new lock record
+		newLock = new LockRecord(nullptr, me);
+		if (wr == nullptr)
+		{
+			// Nobody else is waiting for the write lock, so make the write lock list point to our lock record
+			writeLocks = newLock;
+
+			// If there are no read locks, we can grab it. Any that exist must have a nonzero count.
+			if (readLocks == nullptr)
+			{
+				++newLock->count;
+				return;
+			}
+		}
+		else
+		{
+			// Add ourselves to the queue of tasks waiting for a write lock
+			while (wr->next != nullptr)
+			{
+				wr = wr->next;
+			}
+			wr->next = newLock;
+		}
+	}
 
 	// Wait until we are given the lock
 	do
@@ -437,7 +432,7 @@ void ReadWriteLock::LockForWriting() noexcept
 bool ReadWriteLock::ConditionalLockForWriting() noexcept
 {
 	TaskBase *_ecv_from const me = not_null(TaskBase::GetCallerTaskHandle());
-	RTOSIface::EnterTaskCriticalSection();
+	TaskCriticalSectionLocker lock;
 
 	if (writeLocks == nullptr && readLocks == nullptr)
 	{
@@ -445,18 +440,16 @@ bool ReadWriteLock::ConditionalLockForWriting() noexcept
 		LockRecord *newLock = new LockRecord(nullptr, me);
 		writeLocks = newLock;
 		++newLock->count;
-		RTOSIface::LeaveTaskCriticalSection();
 		return true;
 	}
 
-	RTOSIface::LeaveTaskCriticalSection();
 	return false;
 }
 
 void ReadWriteLock::ReleaseWriter() noexcept
 {
 	TaskBase *_ecv_from const me = not_null(TaskBase::GetCallerTaskHandle());
-	RTOSIface::EnterTaskCriticalSection();
+	TaskCriticalSectionLocker lock;
 
 	LockRecord *_ecv_null wl = writeLocks;
 	RTOS_ASSERT(wl != nullptr && wl->owner == me && wl->count != 0);
@@ -485,13 +478,12 @@ void ReadWriteLock::ReleaseWriter() noexcept
 			}
 		}
 	}
-	RTOSIface::LeaveTaskCriticalSection();
 }
 
 void ReadWriteLock::DowngradeWriter() noexcept
 {
 	TaskBase *_ecv_from const me = not_null(TaskBase::GetCallerTaskHandle());
-	RTOSIface::EnterTaskCriticalSection();
+	TaskCriticalSectionLocker lock;
 	LockRecord *_ecv_null const wl = writeLocks;
 	RTOS_ASSERT(wl != nullptr && wl->owner == me && wl->count == 1);
 	writeLocks = wl->next;
@@ -507,7 +499,6 @@ void ReadWriteLock::DowngradeWriter() noexcept
 			rl->owner->Give(NotifyIndices::ReadWriteLocker);
 		}
 	}
-	RTOSIface::LeaveTaskCriticalSection();
 }
 
 // Return true if there is an active write lock. Must only be called with interrupts disabled or scheduling disabled. Safe to call from an ISR.
@@ -519,29 +510,27 @@ bool ReadWriteLock::IsWriteLocked() const noexcept
 void ReadWriteLock::CheckHasWriteLock() noexcept
 {
 	const TaskBase *_ecv_from const me = not_null(TaskBase::GetCallerTaskHandle());
-	RTOSIface::EnterTaskCriticalSection();
+	TaskCriticalSectionLocker lock;
 	LockRecord *_ecv_null wl = writeLocks;
 	RTOS_ASSERT(wl != nullptr && wl->owner == me && wl->count != 0);
-	RTOSIface::LeaveTaskCriticalSection();
 }
 
 void ReadWriteLock::CheckHasReadLock() noexcept
 {
 	const TaskBase *_ecv_from const me = not_null(TaskBase::GetCallerTaskHandle());
-	RTOSIface::EnterTaskCriticalSection();
+	TaskCriticalSectionLocker lock;
 	LockRecord *_ecv_null rl = readLocks;
 	while (rl != nullptr && rl->owner != me)
 	{
 		rl = rl->next;
 	}
 	RTOS_ASSERT(rl != nullptr && rl->count != 0);
-	RTOSIface::LeaveTaskCriticalSection();
 }
 
 void ReadWriteLock::CheckHasReadOrWriteLock() noexcept
 {
 	const TaskBase *_ecv_from const me = not_null(TaskBase::GetCallerTaskHandle());
-	RTOSIface::EnterTaskCriticalSection();
+	TaskCriticalSectionLocker lock;
 	LockRecord *_ecv_null wl = writeLocks;
 	if (wl == nullptr || wl->owner != me || wl->count == 0)
 	{
@@ -552,7 +541,6 @@ void ReadWriteLock::CheckHasReadOrWriteLock() noexcept
 		}
 		RTOS_ASSERT(rl != nullptr && rl->count != 0);
 	}
-	RTOSIface::LeaveTaskCriticalSection();
 }
 
 #endif
