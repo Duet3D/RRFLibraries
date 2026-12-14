@@ -288,10 +288,9 @@ bool NumericConverter::Accumulate(char c, OptionsType options, function_ref_noex
 }
 
 // Return true if the number fits in an int32 and wasn't specified with a decimal point or an exponent
-// Note, we don't allow the value to be the most negative int32_t available
 bool NumericConverter::FitsInInt32() const noexcept
 {
-	return !hadDecimalPoint && !hadExponent && twos == 0 && fives == 0 && lvalue <= (uint32_t)Int32Max;
+	return !hadDecimalPoint && !hadExponent && twos == 0 && fives == 0 && (lvalue <= (uint32_t)Int32Max || (isNegative && lvalue == (uint32_t)Int32Max + 1u));
 }
 
 // Return true if the number fits in a uint32 and wasn't specified with a decimal point or an exponent
@@ -303,7 +302,7 @@ bool NumericConverter::FitsInUint32() const noexcept
 // Given that FitsInInt32() returns true, return the number as an int32_t
 int32_t NumericConverter::GetInt32() const noexcept
 {
-	return (isNegative) ? -(int32_t)lvalue : (int32_t)lvalue;
+	return isNegative ? (int32_t)(0u - lvalue) : (int32_t)lvalue;		// negate as unsigned, because negating the most negative int32_t would overflow
 }
 
 // We need a table of double-precision constants, but we compile with -fsingle-precision-constant.
